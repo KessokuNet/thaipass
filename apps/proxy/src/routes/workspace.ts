@@ -43,7 +43,7 @@ export const workspaceRoutes = new Elysia({ prefix: "/v1/workspace" })
       activation: data.activation ?? null,
       availability: data.availability ?? "unknown",
       consoleUrl:
-        "https://vertexaisearch.cloud.google/us/home/cid/3c0d3b0e-1de2-4577-bcea-16b67f1f289e",
+        "https://vertexaisearch.cloud.google/us/home/cid/59c01e0d-4e31-4c7e-8193-5e59ccbe1474",
       entitlement: data.entitlement ?? null,
       launchUrl: `${config.origin}/ge/open`,
       ok: true,
@@ -71,7 +71,7 @@ export const workspaceRoutes = new Elysia({ prefix: "/v1/workspace" })
     return {
       appUrl:
         data.appUrl ??
-        "https://auth.cloud.google/signin/locations/global/workforcePools/aip-prd-citizens/providers/aipass?continueUrl=https%3A%2F%2Fvertexaisearch.cloud.google%2Fus%2Fhome%2Fcid%2F3c0d3b0e-1de2-4577-bcea-16b67f1f289e",
+        "https://auth.cloud.google/signin/locations/global/workforcePools/aip-prd-citizens/providers/aipass?continueUrl=https%3A%2F%2Fvertexaisearch.cloud.google%2Fus%2Fhome%2Fcid%2F59c01e0d-4e31-4c7e-8193-5e59ccbe1474",
       ok: true,
     };
   });

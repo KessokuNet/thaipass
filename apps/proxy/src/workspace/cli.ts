@@ -297,7 +297,7 @@ const main = async (): Promise<number> => {
     );
 
     let targetUrl =
-      "https://auth.cloud.google/signin/locations/global/workforcePools/aip-prd-citizens/providers/aipass?continueUrl=https%3A%2F%2Fvertexaisearch.cloud.google%2Fus%2Fhome%2Fcid%2F3c0d3b0e-1de2-4577-bcea-16b67f1f289e";
+      "https://auth.cloud.google/signin/locations/global/workforcePools/aip-prd-citizens/providers/aipass?continueUrl=https%3A%2F%2Fvertexaisearch.cloud.google%2Fus%2Fhome%2Fcid%2F59c01e0d-4e31-4c7e-8193-5e59ccbe1474";
 
     if (handoffRes.ok) {
       const rawHandoff: unknown = await handoffRes.json();
