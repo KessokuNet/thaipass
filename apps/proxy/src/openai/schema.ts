@@ -3,7 +3,11 @@ import { thinkingLevelSchema } from "@thaipass/core/aipass/thinking";
 import type { ThinkingLevel } from "@thaipass/core/aipass/thinking";
 import { toolInputSchema } from "@thaipass/core/tools";
 import type { ToolCall, ToolDefinition, ToolInput } from "@thaipass/core/tools";
-import type { Conversation, TurnRole } from "@thaipass/core/translate";
+import type {
+  Conversation,
+  ToolChoice,
+  TurnRole,
+} from "@thaipass/core/translate";
 import { z } from "zod";
 
 import { contentOf, turnOf } from "./content";
@@ -124,12 +128,31 @@ export const reasoningEffortSchema = z
   .enum(["none", "minimal", "low", "medium", "high", "xhigh"])
   .transform((effort): ThinkingLevel | undefined => EFFORT_LEVELS[effort]);
 
+const toolChoiceSchema = z.union([
+  z
+    .enum(["auto", "none", "required"])
+    .transform((choice): ToolChoice => ({ choice })),
+  z
+    .object({ function: z.object({ name: z.string() }) })
+    .transform((value): ToolChoice => ({
+      choice: "named",
+      name: value.function.name,
+    })),
+  z
+    .object({ name: z.string(), type: z.string().optional() })
+    .transform((value): ToolChoice => ({
+      choice: "named",
+      name: value.name,
+    })),
+]);
+
 export const chatRequestSchema = z.object({
   messages: z.array(messageSchema).optional(),
   model: chatModelSchema.optional(),
   reasoning_effort: reasoningEffortSchema.optional(),
   stream: z.boolean().optional(),
   thinking_level: thinkingLevelSchema.optional(),
+  tool_choice: toolChoiceSchema.optional(),
   tools: z.array(toolSchema).optional(),
 });
 
@@ -139,6 +162,8 @@ export const toThinking = (body: ChatRequest): ThinkingLevel | undefined =>
   body.thinking_level ?? body.reasoning_effort;
 
 export const toConversation = (body: ChatRequest): Conversation => ({
-  tools: body.tools ?? [],
+  toolChoice: body.tool_choice,
+  // `none` offers no tools at all: no guide in the prompt, nothing to split back out.
+  tools: body.tool_choice?.choice === "none" ? [] : (body.tools ?? []),
   turns: body.messages ?? [],
 });

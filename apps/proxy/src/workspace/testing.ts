@@ -1,8 +1,16 @@
-/** Stands in for the workspace's two endpoints, so no test reaches Google. */
+import { z } from "zod";
+
+/** Stands in for the workspace's endpoints, so no test reaches Google. */
+
+const deleteBodySchema = z.object({
+  deleteSessionRequest: z.object({ name: z.string() }).optional(),
+});
 
 export const OXSRF_URL = "https://vertexaisearch.cloud.google/auth/getoxsrf";
 export const ASSIST_URL =
   "https://content-us-discoveryengine.googleapis.com/v1alpha/locations/us/widgetStreamAssist";
+export const DELETE_SESSION_URL =
+  "https://content-us-discoveryengine.googleapis.com/v1alpha/locations/us/widgetDeleteSession";
 
 export const XSRF_KEY = Buffer.from("a-test-signing-key").toString("base64url");
 export const KEY_ID = "key-1";
@@ -40,20 +48,47 @@ export interface WorkspaceStubOptions {
   readonly oxsrf?: readonly number[];
   /** The status each assist call answers with, then 200. */
   readonly assist?: readonly number[];
+  /** The status each session-delete call answers with, then 200. */
+  readonly deleteSession?: readonly number[];
   readonly reply: string;
   readonly pieceSize?: number;
 }
 
 export interface WorkspaceStub {
-  readonly respond: (path: string) => Response | undefined;
-  readonly seen: { assist: number; oxsrf: number };
+  readonly respond: (path: string, init?: RequestInit) => Response | undefined;
+  readonly seen: {
+    assist: number;
+    deleteSession: number;
+    lastDeletedSession: string | undefined;
+    oxsrf: number;
+  };
 }
 
 const DEFAULT_PIECE = 64;
 
 export const workspaceStub = (options: WorkspaceStubOptions): WorkspaceStub => {
-  const seen = { assist: 0, oxsrf: 0 };
-  const respond = (path: string): Response | undefined => {
+  const seen: WorkspaceStub["seen"] = {
+    assist: 0,
+    deleteSession: 0,
+    lastDeletedSession: undefined,
+    oxsrf: 0,
+  };
+  const respond = (path: string, init?: RequestInit): Response | undefined => {
+    if (path === DELETE_SESSION_URL) {
+      const status = options.deleteSession?.[seen.deleteSession] ?? 200;
+      seen.deleteSession += 1;
+      try {
+        const body = deleteBodySchema.parse(
+          JSON.parse(String(init?.body ?? ""))
+        );
+        seen.lastDeletedSession = body.deleteSessionRequest?.name;
+      } catch {
+        seen.lastDeletedSession = undefined;
+      }
+      return status === 200
+        ? new Response("{}")
+        : new Response("no", { status });
+    }
     if (path.startsWith(OXSRF_URL)) {
       const status = options.oxsrf?.[seen.oxsrf] ?? 200;
       seen.oxsrf += 1;

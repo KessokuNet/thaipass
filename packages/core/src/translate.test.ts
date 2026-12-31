@@ -174,3 +174,21 @@ test("names the tool a result answers", () => {
   ]);
   expect(text).toContain("Tool (get_weather): sunny");
 });
+
+test("tells the model a required call is due now", () => {
+  const text = flattenPrompt({
+    toolChoice: { choice: "required" },
+    tools: [WEATHER],
+    turns: [{ content: "hi", role: "user" }],
+  });
+  expect(text).toContain("You must call at least one tool now.");
+});
+
+test("names the one tool a named choice demands", () => {
+  const text = flattenPrompt({
+    toolChoice: { choice: "named", name: "get_weather" },
+    tools: [WEATHER],
+    turns: [{ content: "hi", role: "user" }],
+  });
+  expect(text).toContain("You must call the tool get_weather now.");
+});

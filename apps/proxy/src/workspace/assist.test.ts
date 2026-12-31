@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 
 import type { StreamEvent } from "@thaipass/core/aipass/stream";
+import { configure } from "@thaipass/core/lib/config";
 import { sseResponse, stubUpstream } from "@thaipass/core/testing/upstream";
 import type { Upstream } from "@thaipass/core/testing/upstream";
 import { z } from "zod";
@@ -11,6 +12,7 @@ import {
   ARGON_TEXT,
   argonReply,
   ASSIST_URL,
+  DELETE_SESSION_URL,
   KEY_ID,
   workspaceStub,
   XSRF_KEY,
@@ -169,6 +171,174 @@ test("calls a refused session an auth error, whichever endpoint refused it", asy
       signal: undefined,
     })
   ).rejects.toBeInstanceOf(WorkspaceAuthError);
+});
+
+test("deletes the workspace session after a completed turn", async () => {
+  const stub = workspaceStub({ reply: await argonReply() });
+  upstream = stubUpstream(sseResponse([]), stub.respond);
+  const events = await collect(
+    await streamAssist({
+      model: "gemini-4-argon",
+      prompt: "p",
+      session: SESSION,
+      signal: undefined,
+    })
+  );
+  expect(events.at(-1)).toEqual({ kind: "finish", reason: "stop" });
+  expect(stub.seen.deleteSession).toBe(1);
+  expect(stub.seen.lastDeletedSession).toBe(
+    "collections/default_collection/engines/thai-citizen-app-52/sessions/1"
+  );
+  const body = upstream.bodyOf(
+    DELETE_SESSION_URL,
+    z.object({
+      configId: z.string(),
+      deleteSessionRequest: z.object({ name: z.string() }),
+    })
+  );
+  expect(body.deleteSessionRequest.name).toContain("/sessions/1");
+  expect(body.configId.length).toBeGreaterThan(0);
+});
+
+test("deletes the workspace session when the caller stops reading", async () => {
+  const stub = workspaceStub({ pieceSize: 7, reply: await argonReply() });
+  upstream = stubUpstream(sseResponse([]), stub.respond);
+  const events = await streamAssist({
+    model: "gemini-4-argon",
+    prompt: "p",
+    session: SESSION,
+    signal: undefined,
+  });
+  for await (const event of events) {
+    if (event.kind === "delta") {
+      break;
+    }
+  }
+  expect(stub.seen.deleteSession).toBe(1);
+});
+
+test("a failed session delete never fails the reply", async () => {
+  const stub = workspaceStub({
+    deleteSession: [500, 500],
+    reply: await argonReply(),
+  });
+  upstream = stubUpstream(sseResponse([]), stub.respond);
+  const events = await collect(
+    await streamAssist({
+      model: "gemini-4-argon",
+      prompt: "p",
+      session: SESSION,
+      signal: undefined,
+    })
+  );
+  expect(events.at(-1)).toEqual({ kind: "finish", reason: "stop" });
+  expect(stub.seen.deleteSession).toBe(1);
+});
+
+test("deletes the session when only a reply-less item names it", async () => {
+  const reply = JSON.stringify([
+    {
+      streamAssistResponse: {
+        answer: { replies: [], state: "IN_PROGRESS" },
+        sessionInfo: {
+          session:
+            "collections/default_collection/engines/thai-citizen-app-52/sessions/7",
+        },
+      },
+    },
+    { streamAssistResponse: { answer: { state: "SUCCEEDED" } } },
+  ]);
+  const stub = workspaceStub({ reply });
+  upstream = stubUpstream(sseResponse([]), stub.respond);
+  const events = await collect(
+    await streamAssist({
+      model: "gemini-4-neon",
+      prompt: "p",
+      session: SESSION,
+      signal: undefined,
+    })
+  );
+  expect(events).toEqual([{ kind: "finish", reason: "stop" }]);
+  expect(stub.seen.deleteSession).toBe(1);
+  expect(stub.seen.lastDeletedSession).toBe(
+    "collections/default_collection/engines/thai-citizen-app-52/sessions/7"
+  );
+});
+
+test("captures the session from an item whose reply content fails the schema", async () => {
+  const reply = JSON.stringify([
+    {
+      streamAssistResponse: {
+        answer: {
+          replies: [{ groundedContent: { content: { text: 42 } } }],
+          state: "IN_PROGRESS",
+        },
+        sessionInfo: {
+          session:
+            "collections/default_collection/engines/thai-citizen-app-52/sessions/8",
+        },
+      },
+    },
+    { streamAssistResponse: { answer: { state: "SUCCEEDED" } } },
+  ]);
+  const stub = workspaceStub({ reply });
+  upstream = stubUpstream(sseResponse([]), stub.respond);
+  const events = await collect(
+    await streamAssist({
+      model: "gemini-4-neon",
+      prompt: "p",
+      session: SESSION,
+      signal: undefined,
+    })
+  );
+  expect(events).toEqual([{ kind: "finish", reason: "stop" }]);
+  expect(stub.seen.deleteSession).toBe(1);
+  expect(stub.seen.lastDeletedSession).toContain("/sessions/8");
+});
+
+test("warns instead of silently skipping the delete when no session is named", async () => {
+  const warnings: Record<string, string | number>[] = [];
+  configure({
+    logger: {
+      warn: (fields) => {
+        warnings.push(fields);
+      },
+    },
+  });
+  try {
+    const reply = JSON.stringify([
+      {
+        streamAssistResponse: {
+          answer: {
+            replies: [{ groundedContent: { content: { text: "hi" } } }],
+            state: "SUCCEEDED",
+          },
+        },
+      },
+    ]);
+    const stub = workspaceStub({ reply });
+    upstream = stubUpstream(sseResponse([]), stub.respond);
+    const events = await collect(
+      await streamAssist({
+        model: "gemini-4-neon",
+        prompt: "p",
+        session: SESSION,
+        signal: undefined,
+      })
+    );
+    expect(events).toEqual([
+      { kind: "delta", text: "hi" },
+      { kind: "finish", reason: "stop" },
+    ]);
+    expect(stub.seen.deleteSession).toBe(0);
+    const missing = warnings.find((w) =>
+      String(w["msg"] ?? "").includes("no session captured")
+    );
+    expect(missing).toBeDefined();
+    expect(missing?.["model"]).toBe("gemini-4-neon");
+  } finally {
+    configure({ logger: undefined });
+  }
 });
 
 test("names the status of any other failure", async () => {

@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 
-import { FENCE_CLOSE, FENCE_OPEN, renderToolGuide, splitReply } from "./tools";
+import {
+  FENCE_CLOSE,
+  FENCE_OPEN,
+  renderToolGuide,
+  splitReply,
+  TAG_CLOSE,
+  TAG_OPEN,
+} from "./tools";
 import type { ReplyPart, ToolDefinition } from "./tools";
 
 const WEATHER: ToolDefinition = {
@@ -170,6 +177,70 @@ test("releases an opening object that never closes", () => {
   const parts = splitAll(['{"name":"get_weather"']);
   expect(callsOf(parts)).toEqual([]);
   expect(textOf(parts)).toBe('{"name":"get_weather"');
+});
+
+test("reads a call written as a tag instead of a fence", () => {
+  const parts = splitAll([
+    `Checking.\n\n${TAG_OPEN}{"name":"get_weather","input":{"city":"Bangkok"}}${TAG_CLOSE}`,
+  ]);
+  expect(callsOf(parts)).toEqual([
+    { input: { city: "Bangkok" }, name: "get_weather" },
+  ]);
+  expect(textOf(parts)).toBe("Checking.\n\n");
+});
+
+test("reassembles a tag split across deltas", () => {
+  const whole = `${TAG_OPEN}{"name":"get_weather","input":{}}${TAG_CLOSE}done`;
+  const parts = splitAll([...whole].map((char) => char));
+  expect(callsOf(parts)).toEqual([{ input: {}, name: "get_weather" }]);
+  expect(textOf(parts)).toBe("done");
+});
+
+test("keeps an unknown tag call as verbatim text", () => {
+  const raw = `${TAG_OPEN}{"name":"launch","input":{}}${TAG_CLOSE}`;
+  const parts = splitAll([raw]);
+  expect(callsOf(parts)).toEqual([]);
+  expect(textOf(parts)).toBe(raw);
+});
+
+test("reads arguments written under the OpenAI names", () => {
+  const byArguments = splitAll([
+    block('{"name":"get_weather","arguments":{"city":"Bangkok"}}'),
+  ]);
+  expect(callsOf(byArguments)).toEqual([
+    { input: { city: "Bangkok" }, name: "get_weather" },
+  ]);
+  const stringified = splitAll([
+    block(
+      '{"function":{"name":"get_weather","arguments":"{\\"city\\":\\"Bangkok\\"}"}}'
+    ),
+  ]);
+  expect(callsOf(stringified)).toEqual([
+    { input: { city: "Bangkok" }, name: "get_weather" },
+  ]);
+});
+
+test("reads a tool_calls wrapper holding several calls", () => {
+  const parts = splitAll([
+    block(
+      '{"tool_calls":[{"name":"get_weather","arguments":{"city":"Bangkok"}},{"function":{"name":"get_weather","input":{}}}]}'
+    ),
+  ]);
+  expect(callsOf(parts)).toEqual([
+    { input: { city: "Bangkok" }, name: "get_weather" },
+    { input: {}, name: "get_weather" },
+  ]);
+});
+
+test("matches a tool name spoken in another case", () => {
+  const parts = splitAll([block('{"name":"Get_Weather","input":{}}')]);
+  expect(callsOf(parts)).toEqual([{ input: {}, name: "get_weather" }]);
+});
+
+test("the guide says the tools are the caller's and unlimited", () => {
+  const guide = renderToolGuide([WEATHER]);
+  expect(guide).toContain("run on the caller's machine");
+  expect(guide).toContain("never say tool calls are used up");
 });
 
 test("still opens a fenced block that starts the reply", () => {

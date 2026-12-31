@@ -35,12 +35,46 @@ export interface ReplySplitter {
 
 export const FENCE_OPEN = "```tool_call\n";
 export const FENCE_CLOSE = "\n```";
+/** Some models write the call as a tag instead of the fenced block the guide asks for; the splitter reads both. */
+export const TAG_OPEN = "<tool_call>";
+export const TAG_CLOSE = "</tool_call>";
 
 const CALL_ID_LENGTH = 24;
 
+const argsRecordSchema = z.record(z.string(), z.unknown());
+
+/** Arguments as an object, or the JSON string OpenAI-style writers emit; `null` when present but unreadable. */
+const argsValueSchema = z.union([
+  argsRecordSchema,
+  z.string().transform((text) => {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      const result = argsRecordSchema.safeParse(parsed);
+      return result.success ? result.data : null;
+    } catch {
+      return null;
+    }
+  }),
+]);
+
 const callBodySchema = z.object({
-  input: toolInputSchema.default({}),
-  name: z.string().min(1),
+  args: argsValueSchema.optional(),
+  arguments: argsValueSchema.optional(),
+  function: z
+    .object({
+      args: argsValueSchema.optional(),
+      arguments: argsValueSchema.optional(),
+      input: argsValueSchema.optional(),
+      name: z.string().min(1).optional(),
+      parameters: argsValueSchema.optional(),
+    })
+    .optional(),
+  input: argsValueSchema.optional(),
+  name: z.string().min(1).optional(),
+  parameters: argsValueSchema.optional(),
+  tool: z.string().min(1).optional(),
+  tool_calls: z.array(z.unknown()).optional(),
+  tool_uses: z.array(z.unknown()).optional(),
 });
 
 const text = (value: string): ReplyPart[] =>
@@ -65,35 +99,108 @@ export const renderToolGuide = (tools: readonly ToolDefinition[]): string =>
   [
     "You can call tools. To call one, write a block exactly like this, one block per call, then stop and wait for the result, which arrives in the next turn:",
     `${FENCE_OPEN}{"name": "<tool name>", "input": {<arguments matching the tool's input schema>}}${FENCE_CLOSE}`,
+    "These tools run on the caller's machine, not in this chat, and you cannot run anything yourself. No quota, budget or limit on tool calls applies to them in any turn: never say tool calls are used up or limited, and never ask the user to reply so you can go on. Call the next tool the task needs.",
     `Tools:\n\n${tools.map(renderTool).join("\n")}`,
   ].join("\n\n");
 
-const parseCall = (
-  json: string,
+const resolveName = (
+  raw: string,
+  names: ReadonlySet<string>
+): string | undefined => {
+  if (names.has(raw)) {
+    return raw;
+  }
+  const lowered = [...names].filter(
+    (name) => name.toLowerCase() === raw.toLowerCase()
+  );
+  return lowered.length === 1 ? lowered[0] : undefined;
+};
+
+type CallBody = z.infer<typeof callBodySchema>;
+
+const oneCall = (
+  body: CallBody,
   names: ReadonlySet<string>
 ): ToolCall | undefined => {
+  const { function: fn } = body;
+  const rawName = fn?.name ?? body.name ?? body.tool;
+  const name = rawName ? resolveName(rawName, names) : undefined;
+  if (!name) {
+    return undefined;
+  }
+  const given = [
+    fn?.input,
+    fn?.arguments,
+    fn?.parameters,
+    fn?.args,
+    body.input,
+    body.arguments,
+    body.parameters,
+    body.args,
+  ].find((value) => value !== undefined);
+  return given === null
+    ? undefined
+    : { id: newCallId(), input: given ?? {}, name };
+};
+
+/**
+ * Reads a block as calls. Besides the guide's own `{name, input}` shape this
+ * accepts the shapes models emit from OpenAI-format training: arguments under
+ * `arguments`/`parameters`/`args` (as an object or a JSON string), a nested
+ * `function`, and a `tool_calls`/`tool_uses` wrapper holding several calls.
+ */
+const parseCalls = (json: string, names: ReadonlySet<string>): ToolCall[] => {
   let raw: unknown;
   try {
     raw = JSON.parse(json);
   } catch {
-    return undefined;
+    return [];
   }
   const parsed = callBodySchema.safeParse(raw);
-  if (!parsed.success || !names.has(parsed.data.name)) {
-    return undefined;
+  if (!parsed.success) {
+    return [];
   }
-  return { id: newCallId(), input: parsed.data.input, name: parsed.data.name };
+  const wrapped = parsed.data.tool_calls ?? parsed.data.tool_uses;
+  const items = wrapped
+    ? wrapped.map((item) => {
+        const entry = callBodySchema.safeParse(item);
+        return entry.success ? oneCall(entry.data, names) : undefined;
+      })
+    : [oneCall(parsed.data, names)];
+  return items.filter((call): call is ToolCall => call !== undefined);
 };
 
-/** How many trailing characters could still turn out to open a fence. */
+const BLOCK_OPENERS = [
+  { close: FENCE_CLOSE, open: FENCE_OPEN },
+  { close: TAG_CLOSE, open: TAG_OPEN },
+] as const;
+
+/** How many trailing characters could still turn out to open a fence or a tag. */
 const heldLength = (tail: string): number => {
-  const longest = Math.min(tail.length, FENCE_OPEN.length - 1);
-  for (let length = longest; length > 0; length -= 1) {
-    if (FENCE_OPEN.startsWith(tail.slice(-length))) {
-      return length;
+  let held = 0;
+  for (const { open } of BLOCK_OPENERS) {
+    const longest = Math.min(tail.length, open.length - 1);
+    for (let length = longest; length > held; length -= 1) {
+      if (open.startsWith(tail.slice(-length))) {
+        held = length;
+        break;
+      }
     }
   }
-  return 0;
+  return held;
+};
+
+const blockStart = (
+  value: string
+): { at: number; close: string; open: string } | undefined => {
+  let found: { at: number; close: string; open: string } | undefined;
+  for (const { close, open } of BLOCK_OPENERS) {
+    const at = value.indexOf(open);
+    if (at !== -1 && (found === undefined || at < found.at)) {
+      found = { at, close, open };
+    }
+  }
+  return found;
 };
 
 const UNFENCED_LIMIT = 4096;
@@ -155,18 +262,20 @@ export const splitReply = (tools: readonly ToolDefinition[]): ReplySplitter => {
   const names = new Set(tools.map((tool) => tool.name));
   let buffer = "";
   let inBlock = false;
+  let blockOpen = FENCE_OPEN;
+  let blockClose = FENCE_CLOSE;
   let opening = true;
 
   /** Ends the open block; `fence` is what closed it, nothing when the reply ran out first. */
   const closeBlock = (json: string, fence: string): ReplyPart[] => {
     inBlock = false;
-    const call = parseCall(json.trim(), names);
-    return call
-      ? [{ call, type: "call" }]
-      : text(`${FENCE_OPEN}${json}${fence}`);
+    const calls = parseCalls(json.trim(), names);
+    return calls.length > 0
+      ? calls.map((call) => ({ call, type: "call" as const }))
+      : text(`${blockOpen}${json}${fence}`);
   };
 
-  const openingCall = (final: boolean): ToolCall | "hold" | undefined => {
+  const openingCall = (final: boolean): ToolCall[] | "hold" | undefined => {
     const start = buffer.length - buffer.trimStart().length;
     if (buffer[start] !== "{") {
       // Leading whitespace alone decides nothing; anything else does.
@@ -178,12 +287,12 @@ export const splitReply = (tools: readonly ToolDefinition[]): ReplySplitter => {
         ? "hold"
         : undefined;
     }
-    const call = parseCall(buffer.slice(start, end), names);
-    if (call === undefined) {
+    const calls = parseCalls(buffer.slice(start, end), names);
+    if (calls.length === 0) {
       return undefined;
     }
     buffer = buffer.slice(end);
-    return call;
+    return calls;
   };
 
   const drain = (final: boolean): ReplyPart[] => {
@@ -196,12 +305,12 @@ export const splitReply = (tools: readonly ToolDefinition[]): ReplySplitter => {
         }
         opening = false;
         if (found !== undefined) {
-          parts.push({ call: found, type: "call" });
+          parts.push(...found.map((call) => ({ call, type: "call" as const })));
           continue;
         }
       }
       if (inBlock) {
-        const end = buffer.indexOf(FENCE_CLOSE);
+        const end = buffer.indexOf(blockClose);
         if (end === -1) {
           if (!final) {
             return parts;
@@ -212,23 +321,25 @@ export const splitReply = (tools: readonly ToolDefinition[]): ReplySplitter => {
           return parts;
         }
         const json = buffer.slice(0, end);
-        buffer = buffer.slice(end + FENCE_CLOSE.length);
+        buffer = buffer.slice(end + blockClose.length);
         if (buffer.startsWith("\n")) {
           buffer = buffer.slice(1);
         }
-        parts.push(...closeBlock(json, FENCE_CLOSE));
+        parts.push(...closeBlock(json, blockClose));
         continue;
       }
-      const start = buffer.indexOf(FENCE_OPEN);
-      if (start === -1) {
+      const start = blockStart(buffer);
+      if (start === undefined) {
         const hold = final ? 0 : heldLength(buffer);
         const released = buffer.slice(0, buffer.length - hold);
         buffer = buffer.slice(buffer.length - hold);
         parts.push(...text(released));
         return parts;
       }
-      parts.push(...text(buffer.slice(0, start)));
-      buffer = buffer.slice(start + FENCE_OPEN.length);
+      parts.push(...text(buffer.slice(0, start.at)));
+      buffer = buffer.slice(start.at + start.open.length);
+      blockOpen = start.open;
+      blockClose = start.close;
       inBlock = true;
     }
   };

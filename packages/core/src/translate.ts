@@ -22,7 +22,13 @@ export interface ChatTurn {
   readonly files?: readonly TurnFile[];
 }
 
+export interface ToolChoice {
+  readonly choice: "auto" | "named" | "none" | "required";
+  readonly name?: string;
+}
+
 export interface Conversation {
+  readonly toolChoice?: ToolChoice;
   readonly turns: readonly ChatTurn[];
   readonly tools: readonly ToolDefinition[];
 }
@@ -71,11 +77,19 @@ const turnText = (turn: ChatTurn): string => {
  * With one line of system ahead of it, all ten called the tool on every
  * round. Graders in the autoevals shape send one user message and no system
  * message, which is how this surfaced.
+ *
+ * The caller-machine clause is for agent-shaped surfaces (the workspace
+ * widget's root agent, 2026-12-25), which refuse client tools as not their
+ * own built-ins unless told they are someone else's to write, not run.
  */
 const IMPLIED_SYSTEM =
-  "You are an assistant with the tools described below. Call them when they apply.";
+  "You are an assistant with the tools described below. They run on the caller's machine, not in this chat: you cannot run them or any tool yourself here, and no limit applies to calling them. Call them when they apply.";
 
-export const flattenPrompt = ({ tools, turns }: Conversation): string => {
+export const flattenPrompt = ({
+  toolChoice,
+  tools,
+  turns,
+}: Conversation): string => {
   const system = turns
     .filter((turn) => turn.role === "system")
     .map((turn) => turn.content)
@@ -96,6 +110,15 @@ export const flattenPrompt = ({ tools, turns }: Conversation): string => {
   }
   if (tools.length > 0) {
     blocks.push(renderToolGuide(tools));
+    if (toolChoice?.choice === "required") {
+      blocks.push("You must call at least one tool now.");
+    } else if (
+      toolChoice?.choice === "named" &&
+      toolChoice.name &&
+      tools.some((tool) => tool.name === toolChoice.name)
+    ) {
+      blocks.push(`You must call the tool ${toolChoice.name} now.`);
+    }
   }
   const names = toolNames(convo);
   const lines: string[] = [];

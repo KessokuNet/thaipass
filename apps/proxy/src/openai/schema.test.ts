@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { chatRequestSchema } from "./schema";
+import { chatRequestSchema, toConversation } from "./schema";
 
 test("accepts a minimal streaming request", () => {
   const result = chatRequestSchema.safeParse({
@@ -144,6 +144,36 @@ test("keeps the call a tool message answers", () => {
     content: "sunny",
     role: "tool",
   });
+});
+
+test("reads tool_choice and drops the tools when it is none", () => {
+  const tools = [
+    {
+      function: { name: "get_weather", parameters: { type: "object" } },
+      type: "function",
+    },
+  ];
+  const required = chatRequestSchema.safeParse({
+    messages: [],
+    tool_choice: "required",
+    tools,
+  });
+  expect(required.data?.tool_choice).toEqual({ choice: "required" });
+  const named = chatRequestSchema.safeParse({
+    messages: [],
+    tool_choice: { function: { name: "get_weather" }, type: "function" },
+    tools,
+  });
+  expect(named.data?.tool_choice).toEqual({
+    choice: "named",
+    name: "get_weather",
+  });
+  const none = chatRequestSchema.parse({
+    messages: [],
+    tool_choice: "none",
+    tools,
+  });
+  expect(toConversation(none).tools).toEqual([]);
 });
 
 test("offers function tools under their own names and schemas", () => {
